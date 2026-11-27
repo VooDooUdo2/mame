@@ -317,11 +317,10 @@ void cybertnk_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, c
 {
 	const pen_t *paldata = m_palette->pens();
 
-	int miny = cliprect.min_y;
-	int maxy = cliprect.max_y;
-	int minx = cliprect.min_x;
-	int maxx = cliprect.max_x;
-	uint16_t* dest;
+	int miny = cliprect.top();
+	int maxy = cliprect.bottom();
+	int minx = cliprect.left();
+	int maxx = cliprect.right();
 
 	/*
 
@@ -380,7 +379,7 @@ void cybertnk_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, c
 
 			if ((yy>=miny) && (yy<=maxy))
 			{
-				dest = &bitmap.pix(yy, 0);
+				uint16_t *dest = &bitmap.pix(yy, 0);
 
 				int start,end,inc;
 
@@ -968,7 +967,6 @@ void cybertnk_state::init_cybertnk()
 		// is along the lines of 04 15 26 37 which is awkward to use
 		m_spr_gfx[x] = bitswap<32>(m_spr_gfx[x],  27,26,25,24,   19,18,17,16,  11,10,9,8,  3,2,1,0, 31,30,29,28,   23,22,21,20,   15,14,13,12,   7,6,5,4 );
 	}
-
 }
 
 } // anonymous namespace

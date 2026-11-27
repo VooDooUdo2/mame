@@ -78,10 +78,10 @@ void vector_device::device_start()
 	m_vector_list = std::make_unique<point[]>(MAX_POINTS);
 
 	// register items for saving
-	save_item(STRUCT_MEMBER(m_prevpoint, x));
-	save_item(STRUCT_MEMBER(m_prevpoint, y));
-	save_item(STRUCT_MEMBER(m_prevpoint, col));
-	save_item(STRUCT_MEMBER(m_prevpoint, intensity));
+	save_item(NAME(m_prevpoint.x));
+	save_item(NAME(m_prevpoint.y));
+	save_item(NAME(m_prevpoint.col));
+	save_item(NAME(m_prevpoint.intensity));
 	save_item(NAME(m_frame_period));
 
 	/* allocate and start the vblank timer */
@@ -227,8 +227,8 @@ bool vector_device::video_output_update()
 	const rectangle &visarea = m_visarea;
 	float xscale = 1.0f / (65536 * visarea.width());
 	float yscale = 1.0f / (65536 * visarea.height());
-	float xoffs = (float)visarea.min_x;
-	float yoffs = (float)visarea.min_y;
+	float xoffs = (float)visarea.left();
+	float yoffs = (float)visarea.top();
 
 	point *curpoint;
 

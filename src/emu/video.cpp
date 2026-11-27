@@ -329,7 +329,7 @@ std::string video_manager::speed_text()
 //  file handle
 //-------------------------------------------------
 
-void video_manager::save_snapshot(screen_device *screen, util::core_file &file)
+void video_manager::save_snapshot(screen_device *screen, util::random_write &file)
 {
 	// validate
 	assert(!m_snap_native || screen != nullptr);
@@ -634,7 +634,7 @@ bool video_manager::finish_screen_updates()
 	for (device_video_output_interface &output : iter)
 	{
 		if (auto *screen = dynamic_cast<screen_device *>(&output))
-			screen->update_partial(screen->visible_area().max_y);
+			screen->update_partial(screen->visible_area().bottom());
 
 		if (machine().render().is_live(output))
 			has_live_screen = true;

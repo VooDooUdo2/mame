@@ -422,6 +422,22 @@ int astrocde_state::votrax_speech_status_r()
 
 /*************************************
  *
+ *  IRQ acknowledge
+ *
+ *************************************/
+
+IRQ_CALLBACK_MEMBER(astrocde_state::cpu_acknowledge_irq)
+{
+	if (m_interrupt_clear_on_ack)
+	{
+		m_maincpu->set_input_line(0, CLEAR_LINE);
+	}
+	return m_interrupt_vector;
+}
+
+
+/*************************************
+ *
  *  Memory maps
  *
  *************************************/
@@ -654,14 +670,14 @@ static const ioport_value controller_table[64] =
 static INPUT_PORTS_START( seawolf2 )
 	PORT_START("P1HANDLE")
 	PORT_BIT( 0x3f, 0x1f, IPT_POSITIONAL ) PORT_PLAYER(2) PORT_POSITIONS(64) PORT_REMAP_TABLE(controller_table) PORT_SENSITIVITY(20) PORT_KEYDELTA(4) PORT_CENTERDELTA(0) PORT_CROSSHAIR(X, 2.0, -0.40, 34.0 / 240.0)
-	PORT_DIPNAME( 0x40, 0x00, "Language 1" )        PORT_DIPLOCATION("S2:!1")
-	PORT_DIPSETTING(    0x00, "Language 2" )
-	PORT_DIPSETTING(    0x40, DEF_STR( French ) )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_UNUSED )
 	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_PLAYER(2)
 
 	PORT_START("P2HANDLE")
 	PORT_BIT( 0x3f, 0x1f, IPT_POSITIONAL ) PORT_PLAYER(1) PORT_POSITIONS(64) PORT_REMAP_TABLE(controller_table) PORT_SENSITIVITY(20) PORT_KEYDELTA(4) PORT_CENTERDELTA(0) PORT_CROSSHAIR(X, 2.0, -0.45, 34.0 / 240.0)
-	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_DIPNAME( 0x40, 0x00, "Language 1" )        PORT_DIPLOCATION("S2:!1")
+	PORT_DIPSETTING(    0x00, "Language 2" )
+	PORT_DIPSETTING(    0x40, DEF_STR( French ) )
 	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_PLAYER(1)
 
 	PORT_START("P3HANDLE")
@@ -1213,6 +1229,7 @@ void astrocde_state::astrocade_base(machine_config &config)
 {
 	/* basic machine hardware */
 	Z80(config, m_maincpu, ASTROCADE_CLOCK/4);
+	m_maincpu->set_irq_acknowledge_callback(FUNC(astrocde_state::cpu_acknowledge_irq));
 	/* each game has its own map */
 
 	/* video hardware */

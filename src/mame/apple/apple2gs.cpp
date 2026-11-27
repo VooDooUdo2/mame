@@ -60,14 +60,15 @@
 
 #include "apple2common.h"
 // #include "machine/apple2host.h"
-#include "macadb.h"
 #include "macrtc.h"
 
 #include "bus/a2bus/a2bus.h"
 #include "bus/a2bus/cards.h"
 #include "bus/a2gameio/gameio.h"
+#include "bus/adb/adb.h"
+#include "bus/adb/cards.h"
 #include "bus/rs232/rs232.h"
-#include "cpu/g65816/g65816.h"
+#include "cpu/m6502/w65816.h"
 #include "cpu/m6502/m5074x.h"
 #include "machine/bankdev.h"
 #include "machine/ram.h"
@@ -109,7 +110,7 @@ public:
 		  m_vgctimer(*this, "vgctimer"),
 		  m_acceltimer(*this, "acceltimer"),
 		  m_adbmicro(*this, "adbmicro"),
-		  m_macadb(*this, "macadb"),
+		  m_adbbus(*this, "adb"),
 		  m_ram(*this, "ram"),
 		  m_rom(*this, "maincpu"),
 		  m_docram(*this, "docram"),
@@ -166,13 +167,14 @@ public:
 protected:
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 
 private:
-	required_device<g65816_device> m_maincpu;
+	required_device<w65816_device> m_maincpu;
 	required_device<screen_device> m_screen;
 	required_device<timer_device> m_scantimer, m_vgctimer, m_acceltimer;
 	required_device<m5074x_device> m_adbmicro;
-	required_device<macadb_device> m_macadb;
+	required_device<adb_bus_device> m_adbbus;
 	required_device<ram_device> m_ram;
 	required_region_ptr<u8> m_rom;
 	required_shared_ptr<u8> m_docram;
@@ -289,10 +291,16 @@ private:
 	bool m_adb_line = false;
 
 	// align timing to match observed hardware behavior
-	static constexpr int ALIGN_VBL = 4;
-	static constexpr int ALIGN_CNT = 2;
-	static constexpr int ALIGN_RFB = 1;
-	static constexpr int HPOS_VBL = BORDER_LEFT + ((40 - ALIGN_VBL) * 16);
+	// The w65816 core performs a bus access at the start of the access cycle and sees any timer
+	// that fires during that cycle, so timed events are placed in the middle of the cycle in
+	// which the CPU must first see them, and the beam position is sampled in the middle of
+	// the accessing cycle.  This keeps the alignment independent of the sub-cycle phase
+	// between the CPU clock and the pixel clock.
+	static constexpr int CYCLE_MID = 8; // half of a 1 MHz cycle, in pixels
+	static constexpr int ALIGN_VBL = 1; // VBL begins one cycle before the end of active video
+	static constexpr int ALIGN_CNT = 2; // video counters read two cycles ahead of the video output
+	static constexpr int ALIGN_RFB = 1; // floating bus returns the byte fetched for the next column
+	static constexpr int HPOS_VBL = BORDER_LEFT + ((40 - ALIGN_VBL) * 16) + CYCLE_MID;
 	// hardware testing shows SCB IRQs fire 8 video cycles after VBL
 	static constexpr int HPOS_VGC = HPOS_VBL + (8 * 16);
 	TIMER_DEVICE_CALLBACK_MEMBER(apple2_interrupt);
@@ -357,6 +365,7 @@ private:
 	u8 c300_r(offs_t offset);
 	u8 c300_int_r(offs_t offset);
 	void c300_w(offs_t offset, u8 data);
+	void c300_int_w(offs_t offset, u8 data);
 	u8 c800_r(offs_t offset);
 	void c800_w(offs_t offset, u8 data);
 	u8 inh_r(offs_t offset);
@@ -388,6 +397,13 @@ private:
 	void doc_irq_w(int state);
 	void scc_irq_w(int state);
 	u8 doc_adc_read();
+	u64 sndglu_now() const { return m_doc->attotime_to_clocks(machine().time()); }
+	void sndglu_run(u64 clk);
+	void sndglu_access(u64 clk);
+	void sndglu_read_request(u64 clk);
+	void sndglu_write_request(u64 clk, u8 data);
+	void sndglu_arm();
+	TIMER_CALLBACK_MEMBER(sndglu_tick);
 	u8 apple2gs_read_vector(offs_t offset);
 
 	u8 keyglu_mcu_read(u8 offset);
@@ -396,7 +412,6 @@ private:
 	void keyglu_816_write(u8 offset, u8 data);
 
 	u8 m_adb_p2_last, m_adb_p3_last;
-	int m_adb_reset_freeze = 0;
 	void keyglu_regen_irqs();
 
 	u8 adbmicro_p0_in();
@@ -441,9 +456,32 @@ private:
 	bool m_last_speed = false;
 
 	// Sound GLU variables
+	enum
+	{
+		SNDGLU_IDLE = 0,
+		SNDGLU_WAIT,    // access waiting for its slot
+		SNDGLU_RUN,     // access underway
+		SNDGLU_LATE,    // second half of the access
+		SNDGLU_DONE     // access finished, busy until the DOC cycle ends
+	};
+
 	u8 m_sndglu_ctrl = 0;
 	u16 m_sndglu_addr = 0;
-	int m_sndglu_dummy_read = 0;
+	u8 m_sndglu_dummy_read = 0;
+	u8 m_sndglu_wdata = 0, m_sndglu_xdata = 0;
+	u8 m_sndglu_state = SNDGLU_IDLE;
+	bool m_sndglu_write = false, m_sndglu_queued = false;
+	u64 m_sndglu_clk = 0;       // DOC clock the GLU has been run to
+	u64 m_sndglu_slot = 0;      // DOC clock at which the current access starts
+	bool m_sndglu_ram = false;  // mode and pointer low byte in the middle of the access
+	u8 m_sndglu_lo = 0;
+	u8 m_sndglu_reg = 0;        // DOC register last written, and the slot it was written in
+	u64 m_sndglu_reg_slot = 0;
+	emu_timer *m_sndglu_timer = nullptr;
+
+	// when in a 1 MHz cycle the GLU sees a write or starts the fetch for a read, in DOC clocks
+	static constexpr int SNDGLU_WRITE = 4;
+	static constexpr int SNDGLU_READ = 7;
 
 	// Key GLU variables
 	u8 m_glu_regs[12]{}, m_glu_bus = 0;
@@ -463,6 +501,7 @@ private:
 	device_a2bus_card_interface *m_slotdevice[8]{};
 
 	u32 m_slow_counter = 0;
+	u32 m_slow_step = 0;
 
 	// clock/BRAM
 	u8 m_clkdata = 0, m_clock_control = 0;
@@ -480,6 +519,10 @@ private:
 	void raise_irq(int irq);
 	void lower_irq(int irq);
 	void update_speed();
+	void set_cpu_clock(u32 clock, bool realign);
+	void update_slow_step();
+	void slow_cycle();
+	void get_beam_pos(int &hpos, int &vpos);
 	int get_vpos();
 	void process_clock();
 	void clear_vgcint(u8 data);
@@ -503,17 +546,15 @@ private:
 
 // FF6ACF is speed test routine in ROM 3
 
-// slow_cycle() - take a 1 MHz cycle.  Theory: a 2.8 MHz cycle is 14M / 5.
-// 1 MHz is 14M / 14.  14/5 = 2.8 * 65536 (16.16 fixed point) = 0x2cccd.
-#define slow_cycle() \
-{   \
-	if (m_last_speed && !machine().side_effects_disabled()) \
-	{\
-		m_slow_counter += 0x0002cccd; \
-		int cycles = (m_slow_counter >> 16) & 0xffff; \
-		m_slow_counter &= 0xffff; \
-		m_maincpu->adjust_icount(-cycles); \
-	} \
+// take a 1 MHz cycle
+inline void apple2gs_state::slow_cycle()
+{
+	if (m_last_speed && !machine().side_effects_disabled())
+	{
+		m_slow_counter += m_slow_step;
+		m_maincpu->adjust_icount(-int(m_slow_counter >> 16));
+		m_slow_counter &= 0xffff;
+	}
 }
 
 
@@ -598,8 +639,6 @@ void apple2gs_state::a2bus_inh_w(int state)
 	}
 }
 
-// FPI/CYA chip is connected to the VPB output of the 65816.
-// this facilitates the documented behavior from the Firmware Reference.
 u8 apple2gs_state::apple2gs_read_vector(offs_t offset)
 {
 	// when IOLC shadowing is enabled, vector fetches always go to ROM,
@@ -623,6 +662,8 @@ u8 apple2gs_state::apple2gs_read_vector(offs_t offset)
 
 void apple2gs_state::machine_start()
 {
+	m_sndglu_timer = timer_alloc(FUNC(apple2gs_state::sndglu_tick), this);
+
 	m_ram_ptr = m_ram->pointer();
 	m_ram_size = m_ram->size();
 	m_speaker_state = 0;
@@ -776,6 +817,17 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_sndglu_ctrl));
 	save_item(NAME(m_sndglu_addr));
 	save_item(NAME(m_sndglu_dummy_read));
+	save_item(NAME(m_sndglu_wdata));
+	save_item(NAME(m_sndglu_xdata));
+	save_item(NAME(m_sndglu_state));
+	save_item(NAME(m_sndglu_write));
+	save_item(NAME(m_sndglu_queued));
+	save_item(NAME(m_sndglu_clk));
+	save_item(NAME(m_sndglu_slot));
+	save_item(NAME(m_sndglu_ram));
+	save_item(NAME(m_sndglu_lo));
+	save_item(NAME(m_sndglu_reg));
+	save_item(NAME(m_sndglu_reg_slot));
 	save_item(NAME(m_last_speed));
 	save_item(NAME(m_glu_regs));
 	save_item(NAME(m_glu_bus));
@@ -793,7 +845,6 @@ void apple2gs_state::machine_start()
 	save_item(m_clock_control, "CLKCTRL");
 	save_item(NAME(m_adb_p2_last));
 	save_item(NAME(m_adb_p3_last));
-	save_item(NAME(m_adb_reset_freeze));
 	save_item(NAME(m_accel_unlocked));
 	save_item(NAME(m_accel_stage));
 	save_item(NAME(m_accel_fast));
@@ -810,7 +861,6 @@ void apple2gs_state::machine_start()
 void apple2gs_state::machine_reset()
 {
 	m_adb_p2_last = m_adb_p3_last = 0;
-	m_adb_reset_freeze = 0;
 	m_video->scr_w(0);
 	m_video->set_GS_border(0x02);
 	m_video->set_GS_textcol(0xf2);
@@ -849,12 +899,16 @@ void apple2gs_state::machine_reset()
 	m_slow_counter = 0;
 
 	// always assert full speed on reset
-	m_maincpu->set_unscaled_clock(A2GS_2_8M);
+	set_cpu_clock(A2GS_2_8M.value(), false);
 	m_last_speed = true;
 
 	m_sndglu_ctrl = 0;
 	m_sndglu_addr = 0;
 	m_sndglu_dummy_read = 0;
+	m_sndglu_state = SNDGLU_IDLE;
+	m_sndglu_queued = false;
+	m_sndglu_reg_slot = 0;
+	m_sndglu_timer->adjust(attotime::never);
 
 	m_b0_0000bank.select(0);
 	m_e0_0000bank.select(0);
@@ -889,6 +943,14 @@ void apple2gs_state::machine_reset()
 	// with all the banking reset, now reset the CPU
 	m_maincpu->reset();
 
+	// R105 (200K) and C39 (1uF) delay the ADB MCU's power-on reset by about
+	// 200 ms.  Let the ADB peripherals finish their own startup before the
+	// MCU polls them, and hold the main CPU until the MCU releases P2.5.
+	// Otherwise the mouse still holds ADB low during the initial keyboard
+	// status query, which ROM00 mistakes for Command+Option being held.
+	m_maincpu->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
+	m_adbmicro->pulse_input_line(INPUT_LINE_RESET, attotime::from_msec(200));
+
 	// Setup ZipGS
 	m_accel_present = false;
 	m_accel_unlocked = false;
@@ -907,6 +969,11 @@ void apple2gs_state::machine_reset()
 	}
 }
 
+void apple2gs_state::device_post_load()
+{
+	update_slow_step();
+}
+
 void apple2gs_state::raise_irq(int irq)
 {
 	if (!(m_irqmask & (1 << irq)))
@@ -920,7 +987,7 @@ void apple2gs_state::raise_irq(int irq)
 			accel_temp_delay(5, BIT(m_accel_gsxsettings, 5));
 
 			m_intflag |= INTFLAG_IRQASSERTED;
-			m_maincpu->set_input_line(G65816_LINE_IRQ, ASSERT_LINE);
+			m_maincpu->set_input_line(W65816_IRQ_LINE, ASSERT_LINE);
 		}
 	}
 }
@@ -936,7 +1003,7 @@ void apple2gs_state::lower_irq(int irq)
 		if (!m_irqmask)
 		{
 			m_intflag &= ~INTFLAG_IRQASSERTED;
-			m_maincpu->set_input_line(G65816_LINE_IRQ, CLEAR_LINE);
+			m_maincpu->set_input_line(W65816_IRQ_LINE, CLEAR_LINE);
 		}
 	}
 }
@@ -958,7 +1025,26 @@ void apple2gs_state::update_speed()
 		m_last_speed = false;
 	}
 
-	m_maincpu->set_unscaled_clock(new_speed, !m_last_speed); // re-align with PH0
+	set_cpu_clock(new_speed, !m_last_speed); // re-align with PH0
+}
+
+void apple2gs_state::set_cpu_clock(u32 clock, bool realign)
+{
+	m_maincpu->set_unscaled_clock(clock, realign);
+	update_slow_step();
+}
+
+// a 1 MHz cycle in 16.16 CPU cycles: 14 14M clocks, 2.8 at 2.8 MHz
+void apple2gs_state::update_slow_step()
+{
+	// a ZipGS also waits one 2.8 MHz motherboard cycle to hand over and half a 1 MHz cycle on average for
+	// its next edge (estimated)
+	constexpr u32 SLOW_TICKS = 14;
+	constexpr u32 ZIP_SYNC_TICKS = 12;
+
+	const u32 clock = m_maincpu->unscaled_clock();
+	const u64 ticks = (clock > A2GS_2_8M.value()) ? (SLOW_TICKS + ZIP_SYNC_TICKS) : SLOW_TICKS;
+	m_slow_step = u32((((u64(clock) * ticks) << 16) + (A2GS_14M.value() / 2)) / A2GS_14M.value());
 }
 
 void apple2gs_state::accel_reset()
@@ -1363,9 +1449,6 @@ void apple2gs_state::do_io(int offset)
 			accel_temp_delay(5, (m_accel_slotspk & 1));
 			break;
 
-		case 0x37:  // DMAREG, 16-bit access to CYAREG
-			break;
-
 		case 0x47:  // CLRVBLINT
 			m_intflag &= ~(INTFLAG_VBL | INTFLAG_QUARTER);
 			lower_irq(IRQS_VBL);
@@ -1483,11 +1566,26 @@ void apple2gs_state::do_io(int offset)
 	}
 }
 
+// beam position as seen by a CPU access, sampled in the middle of the accessing cycle
+void apple2gs_state::get_beam_pos(int &hpos, int &vpos)
+{
+	hpos = m_screen->hpos() + CYCLE_MID;
+	vpos = m_screen->vpos();
+	if (hpos >= m_screen->width())
+	{
+		hpos -= m_screen->width();
+		vpos++;
+		if (vpos >= m_screen->height())
+			vpos = 0;
+	}
+}
+
 // return the correct vertical counter per IIgs Tech Note #39
 int apple2gs_state::get_vpos()
 {
-	int vpos = m_screen->vpos();
-	vpos += (m_screen->hpos() >= (BORDER_LEFT + (40 - ALIGN_CNT) * 16)); // adjust for set_raw
+	int hpos, vpos;
+	get_beam_pos(hpos, vpos);
+	vpos += (hpos >= (BORDER_LEFT + (40 - ALIGN_CNT) * 16)); // adjust for set_raw
 
 	if (vpos < BORDER_TOP)
 		vpos += m_screen->height(); // remap top border to bottom of VBL
@@ -1672,7 +1770,11 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			if (!machine().side_effects_disabled())
 				clear_vgcint(~VGCINT_SCANLINE);
 
-			ret = (m_screen->hpos() - BORDER_LEFT) / 16 + (25 + ALIGN_CNT); // adjust for set_raw
+			{
+				int hpos, vpos;
+				get_beam_pos(hpos, vpos);
+				ret = (hpos / 16) - (BORDER_LEFT / 16) + (25 + ALIGN_CNT); // adjust for set_raw
+			}
 			if (ret >= 65)
 				ret -= 65;
 			if (ret > 0)
@@ -1704,33 +1806,40 @@ u8 apple2gs_state::c000_r(offs_t offset)
 		case 0x36:  // SPEED/CYAREG
 			return m_speed;
 
-		case 0x3c:  // SOUNDCTL
-			return m_sndglu_ctrl | 0x1f; // "write only" bits read as 1
+		case 0x37:  // DMAREG
+			return m_a2bus->get_dma_bank();
 
-		case 0x3d:  // SOUNDDATA
-			ret = m_sndglu_dummy_read;
+		case 0x3c:  // SOUNDCTL
 			if (!machine().side_effects_disabled())
 			{
-				if (m_sndglu_ctrl & 0x40)    // docram access
-				{
-					m_sndglu_dummy_read = m_docram[m_sndglu_addr];
-				}
-				else
-				{
-					m_sndglu_dummy_read = m_doc->read(m_sndglu_addr);
-				}
-
-				if (m_sndglu_ctrl & 0x20)    // auto-increment
-				{
-					m_sndglu_addr++;
-				}
+				sndglu_run(sndglu_now() + SNDGLU_READ);
 			}
-			return ret;
+			// "write only" bits read as 1
+			return m_sndglu_ctrl | 0x1f | ((m_sndglu_state != SNDGLU_IDLE) ? 0x80 : 0);
+
+		case 0x3d:  // SOUNDDATA
+			// the CPU gets what the last read fetched, and the fetch for this read starts as the cycle ends
+			if (!machine().side_effects_disabled())
+			{
+				sndglu_run(sndglu_now() + SNDGLU_READ);
+				ret = m_sndglu_dummy_read;
+				sndglu_read_request(sndglu_now() + SNDGLU_READ);
+				return ret;
+			}
+			return m_sndglu_dummy_read;
 
 		case 0x3e:  // SOUNDADRL
+			if (!machine().side_effects_disabled())
+			{
+				sndglu_run(sndglu_now() + SNDGLU_READ);
+			}
 			return m_sndglu_addr & 0xff;
 
 		case 0x3f:  // SOUNDADRH
+			if (!machine().side_effects_disabled())
+			{
+				sndglu_run(sndglu_now() + SNDGLU_READ);
+			}
 			return (m_sndglu_addr >> 8) & 0xff;
 
 		case 0x41:  // INTEN
@@ -1747,9 +1856,6 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			return (m_gameio->sw3_r() ? 0 : 0x80) | uFloatingBus7;
 
 		case 0x61: // button 0 or Open Apple
-			// HACK/TODO: the 65816 loses a race to the microcontroller on reset
-			if (m_adb_reset_freeze > 0 && !machine().side_effects_disabled())
-				m_adb_reset_freeze--;
 			return (((m_gameio->has_sw0() && m_gameio->sw0_r()) || (m_adb_p3_last & 0x20)) ? 0x80 : 0) | uFloatingBus7;
 
 		case 0x62: // button 1 or Option
@@ -1889,6 +1995,8 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			break;
 
 		case 0x06:  // INTCXROMOFF
+			if (m_intcxrom)
+				m_intc8rom = false; // undocumented behavior, differs from IIe
 			m_intcxrom = false;
 			update_slotrom_banks();
 			break;
@@ -2007,16 +2115,19 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			break;
 
 		case 0x34:  // CLOCKCTL
-			if ((data & 0xf) != (m_video->get_GS_border() & 0xf))
-			{
-				m_screen->update_now();
-			}
 			m_clock_control = data & 0x6f;
 			m_video->set_GS_border(data & 0xf);
-			m_rtc->ce_w(BIT(data, 7) ^ 1);
-			if (data & 0x80)
+			if (BIT(data, 7))
 			{
+				m_rtc->ce_w(0);
 				process_clock();
+			}
+			// This used to falsely key off of bit 7, but in emulation mode the (w)65816
+			// writes the unmodified value back during the modify cycle of TSB/TRB, and
+			// that value usually has bit 7 clear.
+			if (!BIT(data, 5))
+			{
+				m_rtc->ce_w(1);
 			}
 			break;
 
@@ -2041,6 +2152,11 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			update_speed();
 			break;
 
+		case 0x37: // DMAREG
+			// bank for DMA transfers
+			m_a2bus->set_dma_bank(data);
+			break;
+
 		case 0x38:  // SCCBREG
 			m_scc->cb_w(0, data);
 			break;
@@ -2058,35 +2174,22 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			break;
 
 		case 0x3c:  // SOUNDCTL
-			m_sndglu_ctrl = data & 0x7f; // make sure DOC is never busy
-			if (!(m_sndglu_ctrl & 0x40)) // clear hi byte of address pointer on DOC access
-			{
-				m_sndglu_addr &= 0xff;
-			}
+			sndglu_run(sndglu_now() + SNDGLU_WRITE);
+			m_sndglu_ctrl = data & 0x7f;
 			break;
 
 		case 0x3d:  // SOUNDDATA
-			if (m_sndglu_ctrl & 0x40)    // docram access
-			{
-				m_docram[m_sndglu_addr] = data;
-			}
-			else
-			{
-				m_doc->write(m_sndglu_addr, data);
-			}
-
-			if (m_sndglu_ctrl & 0x20)    // auto-increment
-			{
-				m_sndglu_addr++;
-			}
+			sndglu_write_request(sndglu_now() + SNDGLU_WRITE, data);
 			break;
 
 		case 0x3e:  // SOUNDADRL
+			sndglu_run(sndglu_now() + SNDGLU_WRITE);
 			m_sndglu_addr &= 0xff00;
 			m_sndglu_addr |= data;
 			break;
 
 		case 0x3f:  // SOUNDADRH
+			sndglu_run(sndglu_now() + SNDGLU_WRITE);
 			m_sndglu_addr &= 0x00ff;
 			m_sndglu_addr |= data<<8;
 			break;
@@ -2218,6 +2321,9 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			break;
 
 		case 0x68: // STATEREG
+			if (m_intcxrom && !(data & 0x01))
+				m_intc8rom = false; // undocumented behavior, differs from IIe
+
 			m_altzp = (data & 0x80);
 			m_video->scr_w(data & 0x40);
 			m_ramrd = (data & 0x20);
@@ -2227,11 +2333,9 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			m_rombank = (data & 0x02);
 			m_intcxrom = (data & 0x01);
 
-			// update the aux state
-			auxbank_update();
-
-			// update LC state
 			lcrom_update();
+			auxbank_update();
+			update_slotrom_banks();
 			break;
 
 		default:
@@ -2242,20 +2346,22 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 
 u8 apple2gs_state::c080_r(offs_t offset)
 {
-	if (!machine().side_effects_disabled())
-	{
-		int slot;
+	int slot;
 
+	if (!machine().side_effects_disabled())
 		slow_cycle();
 
-		offset &= 0x7f;
-		slot = offset / 0x10;
+	offset &= 0x7f;
+	slot = offset / 0x10;
 
-		if (slot == 0)
-		{
+	if (slot == 0)
+	{
+		if (!machine().side_effects_disabled())
 			lc_update(offset & 0xf, false);
-		}
-		else
+	}
+	else
+	{
+		if (!machine().side_effects_disabled())
 		{
 			accel_slot(slot);
 
@@ -2272,21 +2378,21 @@ u8 apple2gs_state::c080_r(offs_t offset)
 
 				update_speed();
 			}
+		}
 
-			// slot 3 always has I/O go to the external card
-			if ((slot != 3) && ((m_slotromsel & (1 << slot)) == 0))
+		// slot 3 always has I/O go to the external card
+		if ((slot != 3) && ((m_slotromsel & (1 << slot)) == 0))
+		{
+			if (slot == 6)
 			{
-				if (slot == 6)
-				{
-					return m_iwm->read(offset & 0xf);
-				}
+				return m_iwm->read(offset & 0xf);
 			}
-			else
+		}
+		else
+		{
+			if (m_slotdevice[slot] != nullptr)
 			{
-				if (m_slotdevice[slot] != nullptr)
-				{
-					return m_slotdevice[slot]->read_c0nx(offset % 0x10);
-				}
+				return m_slotdevice[slot]->read_c0nx(offset % 0x10);
 			}
 		}
 	}
@@ -2405,6 +2511,7 @@ void apple2gs_state::c100_w(offs_t offset, u8 data)
 	}
 }
 
+u8 apple2gs_state::c300_r(offs_t offset) { return read_slot_rom(3, offset); }
 u8 apple2gs_state::c300_int_r(offs_t offset)
 {
 	if ((!m_slotc3rom) && !machine().side_effects_disabled())
@@ -2415,8 +2522,14 @@ u8 apple2gs_state::c300_int_r(offs_t offset)
 	return read_int_rom(0x3c300, offset);
 }
 
-u8 apple2gs_state::c300_r(offs_t offset)  { return read_slot_rom(3, offset); }
 void apple2gs_state::c300_w(offs_t offset, u8 data) { write_slot_rom(3, offset, data); }
+void apple2gs_state::c300_int_w(offs_t offset, u8 data)
+{
+	if ((!m_slotc3rom) && !machine().side_effects_disabled())
+	{
+		m_intc8rom = true;
+	}
+}
 
 u8 apple2gs_state::c800_r(offs_t offset)
 {
@@ -2425,7 +2538,8 @@ u8 apple2gs_state::c800_r(offs_t offset)
 
 	if ((offset == 0x7ff) && !machine().side_effects_disabled())
 	{
-		m_cnxx_slot = CNXX_UNCLAIMED;
+		if (!m_intcxrom)
+			m_cnxx_slot = CNXX_UNCLAIMED;
 		m_intc8rom = false;
 	}
 
@@ -2445,17 +2559,19 @@ u8 apple2gs_state::c800_r(offs_t offset)
 
 void apple2gs_state::c800_w(offs_t offset, u8 data)
 {
-	if ((m_cnxx_slot > 0) && (m_slotdevice[m_cnxx_slot] != nullptr))
+	const int internal = (m_intcxrom) || (m_intc8rom);
+
+	if ((!internal) && (m_cnxx_slot > 0) && (m_slotdevice[m_cnxx_slot] != nullptr))
 	{
 		slow_cycle();
 		m_slotdevice[m_cnxx_slot]->write_c800(offset&0xfff, data);
 	}
 
-	if (offset == 0x7ff)
+	if ((offset == 0x7ff) && !machine().side_effects_disabled())
 	{
-		m_cnxx_slot = CNXX_UNCLAIMED;
+		if (!m_intcxrom)
+			m_cnxx_slot = CNXX_UNCLAIMED;
 		m_intc8rom = false;
-		return;
 	}
 }
 
@@ -2787,11 +2903,12 @@ void apple2gs_state::lc_01_w(offs_t offset, u8 data)
 
 u8 apple2gs_state::read_floatingbus()
 {
-	int h_clock = (m_screen->hpos() - BORDER_LEFT) / 16 + (25 + ALIGN_RFB); // adjust for set_raw
+	int hpos, v_clock;
+	get_beam_pos(hpos, v_clock);
+	int h_clock = (hpos / 16) - (BORDER_LEFT / 16) + (25 + ALIGN_RFB); // adjust for set_raw
 	if (h_clock >= 65)
 		h_clock -= 65;
 
-	int v_clock = m_screen->vpos();
 	if (v_clock < BORDER_TOP)
 		v_clock += m_screen->height(); // remap top border to bottom of VBL
 	v_clock -= BORDER_TOP;
@@ -2812,8 +2929,9 @@ u8 apple2gs_state::read_floatingbus()
 	static bool recurse = false; // no recursion, single thread
 	if (!recurse && ((h_clock < 5) || (v_clock > 199)))
 	{
-		// approximate (for non-flow control instructions) by peeking at PC
-		offs_t pc = m_maincpu->pc();
+		// approximate (for non-flow control instructions) by peeking at the live PC,
+		// which has already advanced past the operand bytes
+		offs_t pc = m_maincpu->get_live_pc();
 		// previous byte, wrapping at bank boundary
 		pc = (pc & 0xff0000) | ((pc - 1) & 0xffff);
 		// prevent recursion via slot firmware or Mega II C07x
@@ -3313,7 +3431,7 @@ void apple2gs_state::vectors_map(address_map &map)
 void apple2gs_state::c300bank_map(address_map &map)
 {
 	map(0x0000, 0x00ff).rw(FUNC(apple2gs_state::c300_r), FUNC(apple2gs_state::c300_w));
-	map(0x0100, 0x01ff).r(FUNC(apple2gs_state::c300_int_r)).nopw();
+	map(0x0100, 0x01ff).rw(FUNC(apple2gs_state::c300_int_r), FUNC(apple2gs_state::c300_int_w));
 }
 
 void apple2gs_state::a2gs_es5503_map(address_map &map)
@@ -3388,11 +3506,12 @@ void apple2gs_state::adbmicro_p2_out(u8 data)
 {
 	if (!BIT(data, 5) && BIT(m_adb_p2_last, 5))
 	{
-		m_adb_reset_freeze = 2;
 		m_a2bus->reset_bus();
-		m_maincpu->reset();
+		m_maincpu->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
 		if (m_accel_present)
+		{
 			accel_reset();
+		}
 		m_video->set_newvideo(0x41);
 		m_banklatch = 1 << 16;
 
@@ -3416,6 +3535,10 @@ void apple2gs_state::adbmicro_p2_out(u8 data)
 		auxbank_update();
 		update_slotrom_banks();
 	}
+	else if (BIT(data, 5) && !BIT(m_adb_p2_last, 5))
+	{
+		m_maincpu->set_input_line(INPUT_LINE_RESET, CLEAR_LINE);
+	}
 
 	if (!(data & 0x10))
 	{
@@ -3438,16 +3561,10 @@ void apple2gs_state::adbmicro_p2_out(u8 data)
 
 void apple2gs_state::adbmicro_p3_out(u8 data)
 {
-	if (((data & 0x08) == 0x08) != m_adb_line)
-	{
-		m_adb_line = (data & 0x8) ? true : false;
-		m_macadb->adb_linechange_w(!m_adb_line);
-	}
-
-	if (m_adb_reset_freeze == 0)
-	{
-		m_adb_p3_last = data;
-	}
+	// m_adb_p3_last is intentionally frozen while the main CPU samples the
+	// modifier inputs across reset, but the M50740's ADB output must remain live.
+	m_adbbus->adb_host_line_w(BIT(data, 3) ? CLEAR_LINE : ASSERT_LINE);
+	m_adb_p3_last = data;
 }
 
 void apple2gs_state::set_adb_line(int linestate)
@@ -3693,6 +3810,191 @@ void apple2gs_state::scc_irq_w(int state)
 	}
 }
 
+/*
+    Sound GLU
+
+    The GLU holds each access to the sound data register until the DOC can take it.  The DOC
+    services one oscillator every 8 of its clocks, and the GLU gets the bus for clocks 3 and 4
+    of each such cycle, staying busy until the cycle ends.  The read latch and the write data
+    are separate, a second access before the first is done is dropped or replaces it, and the
+    pointer and mode are not latched with the request.  Timing follows what the DOCGRADE test
+    suite measures on real hardware.
+*/
+void apple2gs_state::sndglu_access(u64 clk)
+{
+	const bool ram = BIT(m_sndglu_ctrl, 6);
+	const u16 addr = (m_sndglu_addr & 0xff00) | m_sndglu_lo;
+
+	// an access right behind a register write lands on the same register
+	const bool same_reg = (m_sndglu_reg_slot + 8) == m_sndglu_slot;
+	const u8 reg = same_reg ? m_sndglu_reg : m_sndglu_lo;
+
+	// the access can land a little ahead of the CPU's own time
+	m_doc->run_to(clk);
+
+	if (m_sndglu_write)
+	{
+		// changing the mode in the middle of a write loses it
+		if (ram == m_sndglu_ram)
+		{
+			if (ram)
+			{
+				m_docram[addr] = m_sndglu_xdata;
+			}
+			else
+			{
+				m_doc->write(reg, m_sndglu_xdata);
+				m_sndglu_reg = reg;
+				m_sndglu_reg_slot = m_sndglu_slot;
+			}
+		}
+	}
+	else if (m_sndglu_ram)
+	{
+		m_sndglu_dummy_read = m_docram[addr];
+	}
+	else
+	{
+		m_sndglu_dummy_read = m_doc->read(reg);
+		if (same_reg)
+		{
+			// and a read there fights whatever the DOC last fetched
+			m_sndglu_dummy_read &= m_doc->bus_r();
+		}
+	}
+
+	if (BIT(m_sndglu_ctrl, 5))    // auto-increment
+	{
+		m_sndglu_addr++;
+	}
+}
+
+void apple2gs_state::sndglu_run(u64 clk)
+{
+	static constexpr u8 step[] = { 0, 0, 1, 2, 5 };
+
+	while (m_sndglu_state != SNDGLU_IDLE)
+	{
+		// the CPU's side of a tie comes first
+		const u64 when = m_sndglu_slot + step[m_sndglu_state];
+		if (when >= clk)
+		{
+			break;
+		}
+
+		switch (m_sndglu_state)
+		{
+			case SNDGLU_WAIT:
+				m_sndglu_xdata = m_sndglu_wdata;
+				m_sndglu_state = SNDGLU_RUN;
+				break;
+
+			case SNDGLU_RUN:
+				m_sndglu_ram = BIT(m_sndglu_ctrl, 6);
+				m_sndglu_lo = m_sndglu_addr & 0xff;
+				m_sndglu_state = SNDGLU_LATE;
+				break;
+
+			case SNDGLU_LATE:
+				sndglu_access(when);
+				m_sndglu_state = SNDGLU_DONE;
+				break;
+
+			case SNDGLU_DONE:
+				if (m_sndglu_queued)
+				{
+					m_sndglu_queued = false;
+					m_sndglu_write = true;
+					m_sndglu_slot += 8;
+					m_sndglu_state = SNDGLU_WAIT;
+				}
+				else
+				{
+					m_sndglu_state = SNDGLU_IDLE;
+				}
+				break;
+		}
+	}
+
+	m_sndglu_clk = std::max(m_sndglu_clk, clk);
+}
+
+void apple2gs_state::sndglu_arm()
+{
+	if ((m_sndglu_state == SNDGLU_IDLE) || ((m_sndglu_state == SNDGLU_DONE) && !m_sndglu_queued))
+	{
+		m_sndglu_timer->adjust(attotime::never);
+	}
+	else
+	{
+		// a timer fires ahead of the CPU cycle it lands in, and that cycle can still change what
+		// the access sees, so finish the access a cycle late if the CPU doesn't get there first
+		const u64 done = m_sndglu_slot + ((m_sndglu_state == SNDGLU_DONE) ? 10 : 2);
+		const attotime when = m_doc->clocks_to_attotime(done + SNDGLU_READ + 2);
+		m_sndglu_timer->adjust((when > machine().time()) ? (when - machine().time()) : attotime::zero);
+	}
+}
+
+TIMER_CALLBACK_MEMBER(apple2gs_state::sndglu_tick)
+{
+	sndglu_run(sndglu_now() - SNDGLU_READ);
+	sndglu_arm();
+}
+
+void apple2gs_state::sndglu_read_request(u64 clk)
+{
+	clk = std::max(clk, m_sndglu_clk);
+	sndglu_run(clk);
+
+	// a read while the GLU is busy is ignored
+	if (m_sndglu_state == SNDGLU_IDLE)
+	{
+		m_sndglu_write = false;
+		m_sndglu_slot = clk + ((11 - (clk & 7)) & 7);
+		m_sndglu_state = SNDGLU_WAIT;
+	}
+
+	sndglu_arm();
+}
+
+void apple2gs_state::sndglu_write_request(u64 clk, u8 data)
+{
+	clk = std::max(clk, m_sndglu_clk);
+	sndglu_run(clk);
+
+	m_sndglu_wdata = data;
+	switch (m_sndglu_state)
+	{
+		case SNDGLU_IDLE:
+			m_sndglu_write = true;
+			m_sndglu_slot = clk + ((11 - (clk & 7)) & 7);
+			m_sndglu_state = SNDGLU_WAIT;
+			break;
+
+		case SNDGLU_WAIT:
+			// a write takes the place of a read that hasn't started, and the read latch is left
+			// holding whatever the DOC last put on the bus
+			if (!m_sndglu_write)
+			{
+				m_doc->run_to(clk);
+				m_sndglu_dummy_read = m_doc->bus_r();
+				m_sndglu_write = true;
+			}
+			break;
+
+		case SNDGLU_RUN:
+		case SNDGLU_LATE:
+			// lost
+			break;
+
+		case SNDGLU_DONE:
+			m_sndglu_queued = true;
+			break;
+	}
+
+	sndglu_arm();
+}
+
 /* Sound - DOC */
 void apple2gs_state::doc_irq_w(int state)
 {
@@ -3788,9 +4090,9 @@ INPUT_PORTS_END
 void apple2gs_state::apple2gs(machine_config &config)
 {
 	/* basic machine hardware */
-	G65816(config, m_maincpu, A2GS_2_8M);
+	W65816(config, m_maincpu, A2GS_2_8M);
 	m_maincpu->set_addrmap(AS_PROGRAM, &apple2gs_state::apple2gs_map);
-	m_maincpu->set_addrmap(g65816_device::AS_VECTORS, &apple2gs_state::vectors_map);
+	m_maincpu->set_addrmap(w65816_device::AS_VECTORS, &apple2gs_state::vectors_map);
 	m_maincpu->set_dasm_override(FUNC(apple2gs_state::dasm_trampoline));
 	m_maincpu->wdm_handler().set(FUNC(apple2gs_state::wdm_trampoline));
 	TIMER(config, m_scantimer).configure_generic(FUNC(apple2gs_state::apple2_interrupt));
@@ -3810,8 +4112,10 @@ void apple2gs_state::apple2gs(machine_config &config)
 	m_adbmicro->read_p<3>().set(FUNC(apple2gs_state::adbmicro_p3_in));
 	m_adbmicro->write_p<3>().set(FUNC(apple2gs_state::adbmicro_p3_out));
 
-	MACADB(config, m_macadb, A2GS_MASTER_CLOCK/8);
-	m_macadb->adb_data_callback().set(FUNC(apple2gs_state::set_adb_line));
+	ADB_BUS(config, m_adbbus);
+	m_adbbus->out_adb_callback().set(FUNC(apple2gs_state::set_adb_line));
+	ADB_CONNECTOR(config, "adb:0", adb_devices, "iigs_kbd");
+	ADB_CONNECTOR(config, "adb:1", adb_devices, "apple_mouse");
 
 	RTC3430042(config, m_rtc, XTAL(32'768));
 	m_rtc->cko_cb().set(FUNC(apple2gs_state::rtc_vgc));
@@ -3884,6 +4188,7 @@ void apple2gs_state::apple2gs(machine_config &config)
 	m_a2bus->nmi_w().set(FUNC(apple2gs_state::a2bus_nmi_w));
 	m_a2bus->inh_w().set(FUNC(apple2gs_state::a2bus_inh_w));
 	m_a2bus->dma_w().set_inputline(m_maincpu, INPUT_LINE_HALT);
+	m_a2bus->open_bus_r().set(FUNC(apple2gs_state::read_floatingbus));
 	A2BUS_SLOT(config, "sl1", A2GS_7M, m_a2bus, apple2gs_cards, nullptr);
 	A2BUS_SLOT(config, "sl2", A2GS_7M, m_a2bus, apple2gs_cards, nullptr);
 	A2BUS_SLOT(config, "sl3", A2GS_7M, m_a2bus, apple2gs_cards, nullptr);

@@ -34,7 +34,7 @@ HP14782-1
 |-------------------------------------------------------------------------------------------|
 
 Notes:
-    All IC's shown. TMCP-300 and TMC-700 expansions have been installed.
+    All IC's shown. TMCP-300 (audio output) and TMC-700 (RF video/printer) expansions have been installed.
 
     ROM0-5  - Toshiba TMM2732DI 4Kx8 EPROM
     ROM6    - Hitachi HN462732G 4Kx8 EPROM
@@ -80,7 +80,7 @@ Notes:
                 3   mono audio output
                 4   N/C
                 5   mono audio output
-    CN8     - 10x2 pin keyboard connector
+    CN8     - 10x2 pin keyboard connector PCB header
     SW1     - RUN/STOP switch (left=run, right=stop)
     SW2     - internal speaker/external audio switch [TMCP-300]
     P1      - color phase lock adjustment potentiometer
@@ -94,15 +94,32 @@ Notes:
     K2      - RF channel adjustment variable inductor (VHF I) [TMC-700]
     LS1     - loudspeaker
 
-*/
+    Designed by Hannu Peiponen and Timo Virtaneva.
 
-/*
 
-    TODO
+KB-76
 
-    - connect expansion bus
-    - series I ROMs
-    - DOS ROMs
+|---------------------------------------------------------------------------------------------|
+|                                          |--CN1--|                                LED1      |
+|                                                                                             |
+| DEL   1!  2"  3#  4$  5%  6&  7'  8(  9)  0   -=  ^~  @\  BREAK       7   8   9   UP  ESC   |
+|                                                                                             |
+|   CTRL  Q   W   E   R   T   Y   U   I   O   P   Å   ;+  RETURN        4   5   6   RT  SW1   |
+|                                                                                             |
+|    SHIFT  A   S   D   F   G   H   J   K   L   Ö   Ä   :*  LINE        1   2   3   DN  CTRL  |
+|    LOCK                                                   FEED                              |
+|    SHIFT    Z   X   C   V   B   N   M   ,<  .>  /?  SHIFT             ,   0   .   LT  ALT   |
+|                                                                                       MODE  |
+|                          SPACE                                                              |
+|                                                                                             |
+|---------------------------------------------------------------------------------------------|
+
+Notes:
+
+    SW*     - RAFI RS 76 M (mould .516 / code 145 502) switch
+	SW1		- unmarked key
+    LED1    - red power on LED
+    CN1     - 10x2 pin keyboard connector PCB header, bottom side of PCB
 
 */
 
@@ -324,9 +341,6 @@ void tmc600_state::printer_w(uint8_t data)
 	m_centronics->write_data5(BIT(data, 5));
 	m_centronics->write_data6(BIT(data, 6));
 	m_centronics->write_data7(BIT(data, 7));
-
-	m_centronics->write_strobe(0);
-	m_centronics->write_strobe(1);
 }
 
 int tmc600_state::ef2_r()
@@ -388,7 +402,7 @@ QUICKLOAD_LOAD_MEMBER(tmc600_state::quickload_cb)
 
 void tmc600_state::tmc600_map(address_map &map)
 {
-	map(0x0000, 0x5fff).rom();
+	map(0x0000, 0x5fff).rom().nopw();
 	map(0x6000, 0x7fff).ram();
 	map(0xf400, 0xf7ff).m(m_vis, FUNC(cdp1869_device::char_map));
 	map(0xf800, 0xffff).m(m_vis, FUNC(cdp1869_device::page_map));
@@ -399,7 +413,6 @@ void tmc600_state::tmc600_io_map(address_map &map)
 	map(0x03, 0x03).w(m_bwio, FUNC(cdp1852_device::write));
 	map(0x04, 0x04).w(CDP1852_TMC700_TAG, FUNC(cdp1852_device::write));
 	map(0x05, 0x05).rw(FUNC(tmc600_state::rtc_r), FUNC(tmc600_state::vismac_data_w));
-//  map(0x06, 0x06).w(FUNC(tmc600_state::floppy_w);
 	map(0x07, 0x07).w(FUNC(tmc600_state::vismac_register_w));
 }
 
@@ -561,10 +574,11 @@ void tmc600_state::tmc600(machine_config &config)
 	cdp1852_device &prtout(CDP1852(config, CDP1852_TMC700_TAG)); // clock is CDP1802 TPB
 	prtout.mode_cb().set_constant(1);
 	prtout.do_cb().set(FUNC(tmc600_state::printer_w));
+	prtout.sr_cb().set(m_centronics, FUNC(centronics_device::write_strobe)).invert();
 
 	// printer connector
 	CENTRONICS(config, m_centronics, centronics_devices, "printer");
-	m_centronics->busy_handler().set(CDP1802_TAG, FUNC(cosmac_device::ef4_w)).exor(1);
+	m_centronics->busy_handler().set(CDP1802_TAG, FUNC(cosmac_device::ef4_w));
 
 	// cassette
 	CASSETTE(config, m_cassette);
@@ -577,6 +591,8 @@ void tmc600_state::tmc600(machine_config &config)
 
 	// expansion bus connector
 	TMC600_EUROBUS_SLOT(config, m_bus, tmc600_eurobus_cards, nullptr);
+	m_bus->set_memspace(CDP1802_TAG, AS_PROGRAM);
+	m_bus->set_iospace(CDP1802_TAG, AS_IO);
 
 	// internal RAM
 	RAM(config, RAM_TAG).set_default_size("8K");
@@ -589,6 +605,22 @@ void tmc600_state::tmc600(machine_config &config)
 //**************************************************************************
 //  ROM DEFINITIONS
 //**************************************************************************
+
+ROM_START( tmc600 )
+	ROM_REGION( 0x6000, CDP1802_TAG, 0 )
+	ROM_LOAD( "sb30",       0x0000, 0x1000, CRC(95d1292a) SHA1(1fa52d59d3005f8ac74a32c2164fdb22947c2748) )
+	ROM_LOAD( "sb31",       0x1000, 0x1000, CRC(2c8f3d17) SHA1(f14e8adbcddeaeaa29b1e7f3dfa741f4e230f599) )
+	ROM_LOAD( "sb32",       0x2000, 0x1000, CRC(dd58a128) SHA1(be9bdb0fc5e0cc3dcc7f2fb7ccab69bf5b043803) )
+	ROM_LOAD( "sb33",       0x3000, 0x1000, CRC(b7d241fa) SHA1(6f3eadf86c4e3aaf93d123e302a18dc4d9db964b) )
+	ROM_SYSTEM_BIOS( 0, "sb040282", "SB040282" )
+	ROMX_LOAD( "151182",    0x4000, 0x1000, CRC(c1a8d9d8) SHA1(4552e1f06d0e338ba7b0f1c3a20b8a51c27dafde), ROM_BIOS(0) )
+	ROM_SYSTEM_BIOS( 1, "sbdos", "SBDOS" )
+	ROMX_LOAD( "151182_",   0x4000, 0x1000, NO_DUMP, ROM_BIOS(1) )
+	ROMX_LOAD( "151182_v",  0x5000, 0x1000, NO_DUMP, ROM_BIOS(1) )
+
+	ROM_REGION( 0x1000, "chargen", 0 )
+	ROM_LOAD( "chargen",    0x0000, 0x1000, CRC(93f92cbf) SHA1(371156fb38fa5319c6fde537ccf14eed94e7adfb) )
+ROM_END
 
 #if 0
 ROM_START( tmc600s1 )
@@ -608,22 +640,6 @@ ROM_START( tmc600s1 )
 ROM_END
 #endif
 
-ROM_START( tmc600s2 )
-	ROM_REGION( 0x6000, CDP1802_TAG, 0 )
-	ROM_LOAD( "sb30",       0x0000, 0x1000, CRC(95d1292a) SHA1(1fa52d59d3005f8ac74a32c2164fdb22947c2748) )
-	ROM_LOAD( "sb31",       0x1000, 0x1000, CRC(2c8f3d17) SHA1(f14e8adbcddeaeaa29b1e7f3dfa741f4e230f599) )
-	ROM_LOAD( "sb32",       0x2000, 0x1000, CRC(dd58a128) SHA1(be9bdb0fc5e0cc3dcc7f2fb7ccab69bf5b043803) )
-	ROM_LOAD( "sb33",       0x3000, 0x1000, CRC(b7d241fa) SHA1(6f3eadf86c4e3aaf93d123e302a18dc4d9db964b) )
-	ROM_SYSTEM_BIOS( 0, "sb040282", "SB040282" )
-	ROMX_LOAD( "151182",    0x4000, 0x1000, CRC(c1a8d9d8) SHA1(4552e1f06d0e338ba7b0f1c3a20b8a51c27dafde), ROM_BIOS(0) )
-	ROM_SYSTEM_BIOS( 1, "sbdos", "SBDOS" )
-	ROMX_LOAD( "151182_",   0x4000, 0x1000, NO_DUMP, ROM_BIOS(1) )
-	ROMX_LOAD( "151182_v",  0x5000, 0x1000, NO_DUMP, ROM_BIOS(1) )
-
-	ROM_REGION( 0x1000, "chargen", 0 )
-	ROM_LOAD( "chargen",    0x0000, 0x1000, CRC(93f92cbf) SHA1(371156fb38fa5319c6fde537ccf14eed94e7adfb) )
-ROM_END
-
 } // anonymous namespace
 
 //**************************************************************************
@@ -631,5 +647,5 @@ ROM_END
 //**************************************************************************
 
 //    YEAR  NAME      PARENT  COMPAT  MACHINE  INPUT   CLASS         INIT        COMPANY        FULLNAME                     FLAGS
-//COMP( 1982, tmc600s1, 0,      0,      tmc600,  tmc600, tmc600_state, empty_init, "Telercas Oy", "Telmac TMC-600 (Sarja I)",  MACHINE_NOT_WORKING )
-COMP( 1982, tmc600s2, 0,      0,      tmc600,  tmc600, tmc600_state, empty_init, "Telercas Oy", "Telmac TMC-600 (Sarja II)", MACHINE_SUPPORTS_SAVE )
+COMP( 1982, tmc600,   0,      0,      tmc600,  tmc600, tmc600_state, empty_init, "Telercas Oy", "Telmac TMC-600 (Sarja II)", MACHINE_SUPPORTS_SAVE )
+//COMP( 1982, tmc600s1, tmc600, 0,      tmc600,  tmc600, tmc600_state, empty_init, "Telercas Oy", "Telmac TMC-600 (Sarja I)",  MACHINE_SUPPORTS_SAVE )
